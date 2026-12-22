@@ -1,5 +1,14 @@
 const fetchImpl: typeof globalThis.fetch = globalThis.fetch;
 
+class HttpError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
+  }
+}
+
 /**
  * Optional TLS fingerprint (JA3/JA4 impersonation) passed through to Bun's
  * native `fetch(url, { tls })`. Only supported when running under Bun >= 1.4.1;
@@ -73,7 +82,7 @@ export async function fetchURL(
 
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
-        throw new Error(`Failed to fetchURL ${url}: ${response.status}`);
+        throw new HttpError(`Failed to fetchURL ${url}: ${response.status}`, response.status);
       }
 
       if (options?.skipBody) {
@@ -87,6 +96,10 @@ export async function fetchURL(
 
       return response.text();
     } catch (err) {
+      if (err instanceof HttpError) {
+        throw err;
+      }
+
       if (attempt === maxRetries - 1) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           throw new Error(`Request timed out after ${timeoutMs}ms: ${url}`);
@@ -164,7 +177,7 @@ export async function fetchURLStream(
 
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
-        throw new Error(`Failed to fetchStream ${url}: ${response.status}`);
+        throw new HttpError(`Failed to fetchStream ${url}: ${response.status}`, response.status);
       }
 
       if (!response.body) {
@@ -173,6 +186,10 @@ export async function fetchURLStream(
 
       return new ReaderStream(response.body.getReader() as ReadableStreamDefaultReader<Uint8Array>);
     } catch (err) {
+      if (err instanceof HttpError) {
+        throw err;
+      }
+
       if (attempt === maxRetries - 1) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           throw new Error(`Request timed out after ${timeoutMs}ms: ${url}`);
