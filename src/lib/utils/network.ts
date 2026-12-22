@@ -1,5 +1,10 @@
 const fetchImpl: typeof globalThis.fetch = globalThis.fetch;
 
+const DEFAULT_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36';
+const DEFAULT_RETRY = 4;
+const REQUEST_TIMEOUT_MS = 15000;
+
 class HttpError extends Error {
   readonly status: number;
   constructor(message: string, status: number) {
@@ -31,6 +36,41 @@ interface FetchURLOptions {
   retry?: number;
   captureResponse?: (response: Response) => void;
   tls?: BunTlsFingerprint;
+  retryableStatus?: (status: number) => boolean;
+}
+
+/**
+ * Default retry policy. Retries responses that indicate a temporary condition
+ * (request timeout, rate limiting, and most 5xx) and fails fast on responses
+ * that indicate a persistent failure (most 4xx, 501, 505).
+ */
+export function isTransientStatus(status: number): boolean {
+  if (status === 408 || status === 425 || status === 429) return true;
+  if (status === 501 || status === 505) return false;
+  return status >= 500 && status <= 599;
+}
+
+function getRetryAfterMs(response: Response): number | null {
+  const header = response.headers.get('retry-after');
+  if (!header) return null;
+  const trimmed = header.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const date = Date.parse(trimmed);
+  if (!Number.isNaN(date)) return Math.max(0, date - Date.now());
+  return null;
+}
+
+function nextDelayMs(attempt: number, response?: Response): number {
+  if (response) {
+    const retryAfter = getRetryAfterMs(response);
+    if (retryAfter !== null) return retryAfter;
+  }
+  return Math.pow(2, attempt) * 1000;
+}
+
+function isTimeoutError(err: unknown): boolean {
+  return err instanceof DOMException && (err.name === 'AbortError' || err.name === 'TimeoutError');
 }
 
 /**
@@ -43,23 +83,23 @@ export function supportsBunTlsFingerprint(): boolean {
   const parts = Bun.version.split('.').map((n) => parseInt(n, 10) || 0);
   if (parts[0] > 1) return true;
   if (parts[0] < 1) return false;
-  return parts[1] >= 4;
+  if (parts[1] > 4) return true;
+  if (parts[1] < 4) return false;
+  return parts[2] >= 1;
 }
 
 /* eslint-disable preserve-caught-error */
 export async function fetchURL(
   url: string,
-  options: FetchURLOptions = { method: 'GET', retry: 4 },
+  options: FetchURLOptions = { method: 'GET', retry: DEFAULT_RETRY },
 ): Promise<string | unknown> {
-  const maxRetries = (options.retry ?? 4) + 1;
-  const timeoutMs = 15000;
+  const maxAttempts = (options.retry ?? DEFAULT_RETRY) + 1;
+  const isRetryable = options.retryableStatus ?? isTransientStatus;
 
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       const headers: Record<string, string> = {
-        'User-Agent':
-          options.userAgent ||
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36',
+        'User-Agent': options.userAgent || DEFAULT_USER_AGENT,
         ...options.customHeaders,
       };
 
@@ -67,7 +107,7 @@ export async function fetchURL(
         method: options.method,
         headers,
         body: options.body,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         keepalive: false,
       };
 
@@ -81,6 +121,16 @@ export async function fetchURL(
       options.captureResponse?.(response);
 
       if (!response.ok) {
+        const transient = isRetryable(response.status);
+        const hasAttemptsLeft = attempt < maxAttempts - 1;
+
+        if (transient && hasAttemptsLeft) {
+          const delay = nextDelayMs(attempt, response);
+          await response.body?.cancel().catch(() => {});
+          await new Promise((resolve) => setTimeout(resolve, delay));
+          continue;
+        }
+
         await response.body?.cancel().catch(() => {});
         throw new HttpError(`Failed to fetchURL ${url}: ${response.status}`, response.status);
       }
@@ -100,19 +150,25 @@ export async function fetchURL(
         throw err;
       }
 
-      if (attempt === maxRetries - 1) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          throw new Error(`Request timed out after ${timeoutMs}ms: ${url}`);
+      // A malformed JSON payload is a persistent failure of this response, not
+      // a transient transport problem; don't burn retries on it.
+      if (err instanceof SyntaxError) {
+        throw err;
+      }
+
+      if (attempt === maxAttempts - 1) {
+        if (isTimeoutError(err)) {
+          throw new Error(`Request timed out after ${REQUEST_TIMEOUT_MS}ms: ${url}`);
         }
         throw err;
       }
 
-      const delay = Math.pow(2, attempt) * 1000;
+      const delay = nextDelayMs(attempt);
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }
 
-  throw new Error(`Failed to fetch ${url} after ${maxRetries} attempts`);
+  throw new Error(`Failed to fetch ${url} after ${maxAttempts} attempts`);
 }
 
 export class ReaderStream {
@@ -146,17 +202,16 @@ export async function fetchURLStream(
     body?: string;
     retry?: number;
     tls?: BunTlsFingerprint;
+    retryableStatus?: (status: number) => boolean;
   } = { method: 'GET', retry: 0 },
 ): Promise<ReaderStream> {
-  const maxRetries = (options.retry ?? 0) + 1;
-  const timeoutMs = 15000;
+  const maxAttempts = (options.retry ?? 0) + 1;
+  const isRetryable = options.retryableStatus ?? isTransientStatus;
 
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       const headers: Record<string, string> = {
-        'User-Agent':
-          options.userAgent ||
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36',
+        'User-Agent': options.userAgent || DEFAULT_USER_AGENT,
         ...options.customHeaders,
       };
 
@@ -164,7 +219,7 @@ export async function fetchURLStream(
         method: options.method,
         headers,
         body: options.body,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         keepalive: false,
       };
 
@@ -176,12 +231,22 @@ export async function fetchURLStream(
       const response = await fetchImpl(url, init as RequestInit);
 
       if (!response.ok) {
+        const transient = isRetryable(response.status);
+        const hasAttemptsLeft = attempt < maxAttempts - 1;
+
+        if (transient && hasAttemptsLeft) {
+          const delay = nextDelayMs(attempt, response);
+          await response.body?.cancel().catch(() => {});
+          await new Promise((resolve) => setTimeout(resolve, delay));
+          continue;
+        }
+
         await response.body?.cancel().catch(() => {});
         throw new HttpError(`Failed to fetchStream ${url}: ${response.status}`, response.status);
       }
 
       if (!response.body) {
-        throw new Error(`No response body for ${url}`);
+        throw new HttpError(`No response body for ${url}`, response.status);
       }
 
       return new ReaderStream(response.body.getReader() as ReadableStreamDefaultReader<Uint8Array>);
@@ -190,17 +255,17 @@ export async function fetchURLStream(
         throw err;
       }
 
-      if (attempt === maxRetries - 1) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          throw new Error(`Request timed out after ${timeoutMs}ms: ${url}`);
+      if (attempt === maxAttempts - 1) {
+        if (isTimeoutError(err)) {
+          throw new Error(`Request timed out after ${REQUEST_TIMEOUT_MS}ms: ${url}`);
         }
         throw err;
       }
 
-      const delay = Math.pow(2, attempt) * 1000;
+      const delay = nextDelayMs(attempt);
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }
 
-  throw new Error(`Failed to fetch ${url} after ${maxRetries} attempts`);
+  throw new Error(`Failed to fetch ${url} after ${maxAttempts} attempts`);
 }
