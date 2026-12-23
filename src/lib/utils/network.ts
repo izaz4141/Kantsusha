@@ -5,6 +5,16 @@ const DEFAULT_USER_AGENT =
 const DEFAULT_RETRY = 4;
 const REQUEST_TIMEOUT_MS = 15000;
 const MAX_RETRY_WAIT_MS = 30000;
+const RETRY_SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE', 'PUT', 'DELETE']);
+
+/**
+ * Whether a body-read failure for this method is safe to retry. Body-read
+ * failures happen *after* the server has received (and may have committed) the
+ * request, so retrying is only safe for idempotent methods.
+ */
+function isRetrySafeMethod(method: string | undefined): boolean {
+  return RETRY_SAFE_METHODS.has((method ?? 'GET').toUpperCase());
+}
 
 class HttpError extends Error {
   readonly status: number;
@@ -38,6 +48,7 @@ interface FetchURLOptions {
   captureResponse?: (response: Response) => void;
   tls?: BunTlsFingerprint;
   retryableStatus?: (status: number) => boolean;
+  retryNonIdempotentBodyFailures?: boolean;
 }
 
 /**
@@ -119,8 +130,11 @@ export async function fetchURL(
 ): Promise<string | unknown> {
   const maxAttempts = (options.retry ?? DEFAULT_RETRY) + 1;
   const isRetryable = options.retryableStatus ?? isTransientStatus;
+  const retryBodyFailures =
+    options.retryNonIdempotentBodyFailures ?? isRetrySafeMethod(options.method);
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let responseReceived = false;
     try {
       const headers: Record<string, string> = {
         'User-Agent': options.userAgent || DEFAULT_USER_AGENT,
@@ -164,6 +178,8 @@ export async function fetchURL(
         throw new HttpError(`Failed to fetchURL ${url}: ${response.status}`, response.status);
       }
 
+      responseReceived = true;
+
       if (options?.skipBody) {
         await response.body?.cancel().catch(() => {});
         return response;
@@ -183,6 +199,10 @@ export async function fetchURL(
       // a transient transport problem; don't burn retries on it.
       if (err instanceof SyntaxError) {
         throw err;
+      }
+
+      if (responseReceived && !retryBodyFailures) {
+        rethrowFetchError(err, url);
       }
 
       if (attempt === maxAttempts - 1) {
@@ -229,12 +249,16 @@ export async function fetchURLStream(
     retry?: number;
     tls?: BunTlsFingerprint;
     retryableStatus?: (status: number) => boolean;
+    retryNonIdempotentBodyFailures?: boolean;
   } = { method: 'GET', retry: 0 },
 ): Promise<ReaderStream> {
   const maxAttempts = (options.retry ?? 0) + 1;
   const isRetryable = options.retryableStatus ?? isTransientStatus;
+  const retryBodyFailures =
+    options.retryNonIdempotentBodyFailures ?? isRetrySafeMethod(options.method);
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let responseReceived = false;
     try {
       const headers: Record<string, string> = {
         'User-Agent': options.userAgent || DEFAULT_USER_AGENT,
@@ -276,6 +300,8 @@ export async function fetchURLStream(
         throw new HttpError(`Failed to fetchStream ${url}: ${response.status}`, response.status);
       }
 
+      responseReceived = true;
+
       if (!response.body) {
         throw new HttpError(`No response body for ${url}`, response.status);
       }
@@ -284,6 +310,10 @@ export async function fetchURLStream(
     } catch (err) {
       if (err instanceof HttpError) {
         throw err;
+      }
+
+      if (responseReceived && !retryBodyFailures) {
+        rethrowFetchError(err, url);
       }
 
       if (attempt === maxAttempts - 1) {
