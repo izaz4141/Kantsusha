@@ -4,6 +4,7 @@ const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36';
 const DEFAULT_RETRY = 4;
 const REQUEST_TIMEOUT_MS = 15000;
+const MAX_RETRY_WAIT_MS = 30000;
 
 class HttpError extends Error {
   readonly status: number;
@@ -88,6 +89,29 @@ export function supportsBunTlsFingerprint(): boolean {
   return parts[2] >= 1;
 }
 
+/**
+ * Sleeps for `delayMs`, unless that exceeds `MAX_RETRY_WAIT_MS`, in which case
+ * it invokes `onExceeded` instead. Callers pass a `() => never` callback so the
+ * control flow (and TS narrowing) knows an over-budget wait is fatal.
+ */
+async function boundedWait(delayMs: number, onExceeded: () => never): Promise<void> {
+  if (delayMs > MAX_RETRY_WAIT_MS) {
+    onExceeded();
+  }
+  await new Promise((resolve) => setTimeout(resolve, delayMs));
+}
+
+/**
+ * Converts a transport error into the error we surface: a timeout gets a clear
+ * message, anything else is rethrown as-is. Always throws.
+ */
+function rethrowFetchError(err: unknown, url: string): never {
+  if (isTimeoutError(err)) {
+    throw new Error(`Request timed out after ${REQUEST_TIMEOUT_MS}ms: ${url}`);
+  }
+  throw err;
+}
+
 /* eslint-disable preserve-caught-error */
 export async function fetchURL(
   url: string,
@@ -127,7 +151,12 @@ export async function fetchURL(
         if (transient && hasAttemptsLeft) {
           const delay = nextDelayMs(attempt, response);
           await response.body?.cancel().catch(() => {});
-          await new Promise((resolve) => setTimeout(resolve, delay));
+          await boundedWait(delay, () => {
+            throw new HttpError(
+              `Retry wait ${delay}ms exceeds budget ${MAX_RETRY_WAIT_MS}ms for ${url}`,
+              response.status,
+            );
+          });
           continue;
         }
 
@@ -141,10 +170,10 @@ export async function fetchURL(
       }
 
       if (options?.returnText === false) {
-        return response.json();
+        return await response.json();
       }
 
-      return response.text();
+      return await response.text();
     } catch (err) {
       if (err instanceof HttpError) {
         throw err;
@@ -157,14 +186,11 @@ export async function fetchURL(
       }
 
       if (attempt === maxAttempts - 1) {
-        if (isTimeoutError(err)) {
-          throw new Error(`Request timed out after ${REQUEST_TIMEOUT_MS}ms: ${url}`);
-        }
-        throw err;
+        rethrowFetchError(err, url);
       }
 
       const delay = nextDelayMs(attempt);
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      await boundedWait(delay, () => rethrowFetchError(err, url));
     }
   }
 
@@ -237,7 +263,12 @@ export async function fetchURLStream(
         if (transient && hasAttemptsLeft) {
           const delay = nextDelayMs(attempt, response);
           await response.body?.cancel().catch(() => {});
-          await new Promise((resolve) => setTimeout(resolve, delay));
+          await boundedWait(delay, () => {
+            throw new HttpError(
+              `Retry wait ${delay}ms exceeds budget ${MAX_RETRY_WAIT_MS}ms for ${url}`,
+              response.status,
+            );
+          });
           continue;
         }
 
@@ -256,14 +287,11 @@ export async function fetchURLStream(
       }
 
       if (attempt === maxAttempts - 1) {
-        if (isTimeoutError(err)) {
-          throw new Error(`Request timed out after ${REQUEST_TIMEOUT_MS}ms: ${url}`);
-        }
-        throw err;
+        rethrowFetchError(err, url);
       }
 
       const delay = nextDelayMs(attempt);
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      await boundedWait(delay, () => rethrowFetchError(err, url));
     }
   }
 
